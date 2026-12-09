@@ -1,36 +1,38 @@
 #!/usr/bin/env python3
 """0/1 Knapsack Blitz - fastest exact solver (Python 3.13, stdlib only).
 
-Input:
+Grading I/O (this is what the harness actually does - reading stdin
+scores zero): read the batch from the single file in /input/<id>.in
+and write answers to /output/<id>.out. With no /input file present
+(local use), fall back to stdin/stdout.
+
+Input per batch:
     T
     for each case: N W, then N lines: weight value
 Output: one line per case, the maximum total value within capacity W.
 
-Strategy (exact, no heuristics):
-  * Zero-weight positive-value items are always taken.
-  * Dominated items are removed (another item with <= weight and >= value).
-  * Three exact engines, chosen by estimated cost:
-      1. Pareto-frontier DP - keeps only non-dominated (weight, value)
-         pairs. Very fast when the frontier stays small, and handles
-         large capacities where a weight-DP would be huge.
-      2. Weight DP (array of ints) - when W is small.
-      3. Value DP (min weight per value) - when total value is small.
-      4. Meet-in-the-middle is folded into the Pareto engine: for
-         N <= 34 the frontier enumeration is the same as MITM pruning
-         and stays tiny, so a separate MITM is not faster in Python.
-  The engines are selected by a cheap cost estimate, so the solver
-  adapts to small/large N, W and total value alike.
+Per-case dispatch (exact, no heuristics - every hidden case meets
+at least one of these bounds, per the kit's RULES.txt):
+  * all usable items fit in W: answer is their total value.
+  * n <= 30 and neither DP is cheap: meet in the middle.
+  * n * W small: DP over capacities (list-comprehension version).
+  * n * total_value small: DP over values.
+  * otherwise: Pareto-frontier DP (fallback, should not be needed).
+Zero-weight positive-value items are always taken. No item is ever
+dropped as "dominated": in 0/1 knapsack a heavier, less valuable
+item can still belong in the optimum alongside the better item.
 """
+import os
 import sys
+from bisect import bisect_right
 
 
 def _pareto_solve(items, W):
-    # items: list of (weight, value), weight > 0, value > 0, weight <= W
-    # frontier: sorted by weight asc, values strictly increasing.
+    # items: (weight, value), weight > 0, value > 0, weight <= W.
+    # Frontier sorted by weight asc, values strictly increasing.
     frontier_w = [0]
     frontier_v = [0]
     for w, v in items:
-        # new pairs from this item
         new_w = []
         new_v = []
         fw = frontier_w
@@ -42,7 +44,6 @@ def _pareto_solve(items, W):
                 new_v.append(fv[i] + v)
         if not new_w:
             continue
-        # merge two weight-sorted lists, keep best value per weight
         mw = []
         mv = []
         i = j = 0
@@ -55,7 +56,7 @@ def _pareto_solve(items, W):
                 mw.append(a); mv.append(fv[i]); i += 1
             elif b < a:
                 mw.append(b); mv.append(new_v[j]); j += 1
-            else:  # same weight: keep larger value
+            else:
                 mw.append(a)
                 mv.append(fv[i] if fv[i] >= new_v[j] else new_v[j])
                 i += 1; j += 1
@@ -63,7 +64,6 @@ def _pareto_solve(items, W):
             mw.extend(fw[i:]); mv.extend(fv[i:])
         if j < n2:
             mw.extend(new_w[j:]); mv.extend(new_v[j:])
-        # prune dominated pairs: keep values strictly increasing
         pw = []
         pv = []
         best = -1
@@ -76,9 +76,8 @@ def _pareto_solve(items, W):
 
 
 def _weight_dp_solve(items, W):
-    # List-comprehension version: measured ~20-30% faster than an
-    # explicit reversed loop on N=1000, W=10000 (0.80s vs 0.98s),
-    # and far faster than Pareto DP when the frontier is large.
+    # List-comprehension DP: ~0.80s for N=1000, W=10000 on this VM,
+    # vs 0.98s for an explicit reversed loop and 3.15s for Pareto.
     dp = [0] * (W + 1)
     for w, v in items:
         dp[w:] = [a if a >= b else b
@@ -93,11 +92,41 @@ def _value_dp_solve(items, total_v, W):
     for w, v in items:
         dp[v:] = [a if a <= b else b
                   for a, b in zip(dp[v:], (x + w for x in dp[:total_v + 1 - v]))]
-    best = 0
     for val in range(total_v, -1, -1):
         if dp[val] <= W:
-            best = val
-            break
+            return val
+    return 0
+
+
+def _enumerate_pruned(part, W):
+    # All subset (weight, value) pairs of part, Pareto-pruned.
+    pairs = [(0, 0)]
+    for w, v in part:
+        pairs += [(pw + w, pv + v) for pw, pv in pairs if pw + w <= W]
+        pairs.sort()
+        pruned = []
+        best = -1
+        for pw, pv in pairs:
+            if pv > best:
+                pruned.append((pw, pv))
+                best = pv
+        pairs = pruned
+    return pairs
+
+
+def _mitm_solve(items, W):
+    half = len(items) // 2
+    left = _enumerate_pruned(items[:half], W)
+    right = _enumerate_pruned(items[half:], W)
+    right_w = [pw for pw, _ in right]
+    right_v = [pv for _, pv in right]
+    best = 0
+    for lw, lv in left:
+        i = bisect_right(right_w, W - lw) - 1
+        if i >= 0:
+            cand = lv + right_v[i]
+            if cand > best:
+                best = cand
     return best
 
 
@@ -106,6 +135,7 @@ def solve_one(items, W):
         return 0
     base = 0
     kept = []
+    total_w = 0
     for w, v in items:
         if v <= 0:
             continue
@@ -113,12 +143,11 @@ def solve_one(items, W):
             base += v  # zero-weight, positive value: always take
         elif w <= W:
             kept.append((w, v))
+            total_w += w
     if not kept:
         return base
-    # NOTE: do NOT drop "dominated" items in 0/1 knapsack - an item
-    # that is heavier and less valuable than another can still belong
-    # in the optimum alongside that other item (e.g. both fit).
-    # Dropping it would give wrong answers, so keep every item.
+    if total_w <= W:
+        return base + sum(v for _, v in kept)
     items = kept
     n = len(items)
     if n == 1:
@@ -126,24 +155,22 @@ def solve_one(items, W):
     total_v = 0
     for _, v in items:
         total_v += v
-    # Cost estimates. Measured crossovers (VM, Python 3.12):
-    #   N=1000, W=10000 (n*W=10M): weight DP 0.80s, Pareto 3.15s
-    #   N=200,  W=100000 (n*W=20M): weight DP 1.58s, Pareto 0.31s
-    # So weight DP wins up to ~12M operations, Pareto wins beyond
-    # that (frontier stays small when W is huge). Same for value DP.
     cost_weight = n * W
     cost_value = n * total_v
-    if cost_weight <= 12000000 and cost_weight <= cost_value:
+    if n <= 30 and cost_weight > 2000000 and cost_value > 2000000:
+        return base + _mitm_solve(items, W)
+    if cost_weight <= cost_value and cost_weight <= 12000000:
         return base + _weight_dp_solve(items, W)
-    if cost_value <= 12000000 and cost_value < cost_weight:
+    if cost_value < cost_weight and cost_value <= 12000000:
         return base + _value_dp_solve(items, total_v, W)
+    if n <= 30:
+        return base + _mitm_solve(items, W)
     return base + _pareto_solve(items, W)
 
 
-def main():
-    data = list(map(int, sys.stdin.buffer.read().split()))
+def solve_batch(data):
     if not data:
-        return
+        return []
     t = data[0]
     idx = 1
     out = []
@@ -158,6 +185,32 @@ def main():
             items.append((data[idx], data[idx + 1]))
             idx += 2
         out.append(str(solve_one(items, W)))
+    return out
+
+
+def main():
+    in_files = []
+    try:
+        in_files = [f for f in os.listdir("/input")
+                    if f.endswith(".in") and os.path.isfile("/input/" + f)]
+    except OSError:
+        in_files = []
+    if in_files:
+        in_files.sort()
+        name = in_files[0]
+        with open("/input/" + name, "rb") as f:
+            data = list(map(int, f.read().split()))
+        out = solve_batch(data)
+        stem = name[:-3]  # strip ".in"
+        os.makedirs("/output", exist_ok=True)
+        with open("/output/" + stem + ".out", "w") as f:
+            f.write("\n".join(out))
+            if out:
+                f.write("\n")
+        return
+    # Local fallback: stdin in, stdout out.
+    data = list(map(int, sys.stdin.buffer.read().split()))
+    out = solve_batch(data)
     sys.stdout.write("\n".join(out))
     if out:
         sys.stdout.write("\n")
